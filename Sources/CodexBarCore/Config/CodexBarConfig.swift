@@ -268,6 +268,17 @@ public struct ProviderConfig: Codable, Sendable, Identifiable {
         if let tokenAccounts = copy.tokenAccounts {
             copy.tokenAccounts = tokenAccounts.sanitizedForDump()
         }
+        if copy.zoomMateSelectedAccountID != nil {
+            copy.zoomMateSelectedAccountID = "[REDACTED]"
+        }
+        if let known = copy.zoomMateKnownAccounts {
+            copy.zoomMateKnownAccounts = known.map { entry in
+                ZoomMateKnownAccountConfig(
+                    id: "[REDACTED]",
+                    identityAliases: entry.identityAliases.map { _ in "[REDACTED]" },
+                    displayLabel: "[REDACTED]")
+            }
+        }
         return copy
     }
 

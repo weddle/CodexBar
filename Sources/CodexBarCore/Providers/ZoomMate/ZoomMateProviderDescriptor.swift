@@ -99,7 +99,15 @@ struct ZoomMateWebFetchStrategy: ProviderFetchStrategy {
     }
 
     func fetch(_ context: ProviderFetchContext) async throws -> ProviderFetchResult {
+        if let zoommate = context.settings?.zoommate,
+           let known = zoommate.knownAccounts,
+           known.count > 1,
+           zoommate.selectedAccountID == nil
+        {
+            throw ZoomMateUsageError.accountSelectionRequired
+        }
         let cookieSource = context.settings?.zoommate?.cookieSource ?? .auto
+        let selectedAccountID = context.settings?.zoommate?.selectedAccountID
         do {
             return try await self.fetchOnce(context, allowCachedCookieHeader: true)
         } catch ZoomMateUsageError.invalidCredentials where cookieSource == .auto {
@@ -107,7 +115,12 @@ struct ZoomMateWebFetchStrategy: ProviderFetchStrategy {
             // cached headers and retry once against a fresh browser import, mirroring
             // OpenCodeUsageFetchStrategy. Outside user-initiated contexts the import is
             // gate-blocked, so the retry surfaces `noSession` instead of replaying a dead cookie.
-            CookieHeaderCache.clear(provider: .zoommate)
+            if let selected = selectedAccountID?.trimmingCharacters(in: .whitespacesAndNewlines), !selected.isEmpty {
+                let current = ZoomMateScopedCookieStore.load(forAccountID: selected)
+                _ = ZoomMateScopedCookieStore.clearIfCurrent(forAccountID: selected, expected: current)
+            } else {
+                CookieHeaderCache.clear(provider: .zoommate)
+            }
             return try await self.fetchOnce(context, allowCachedCookieHeader: false)
         }
     }
@@ -118,12 +131,14 @@ struct ZoomMateWebFetchStrategy: ProviderFetchStrategy {
     {
         let fetcher = ZoomMateUsageFetcher(browserDetection: context.browserDetection)
         let manual = Self.manualCookieHeader(from: context)
+        let selectedAccountID = context.settings?.zoommate?.selectedAccountID
         let logger: (@Sendable (String) -> Void)? = context.verbose
             ? { @Sendable msg in CodexBarLog.logger(LogCategories.provider(.zoommate)).verbose(msg) }
             : nil
         let requestContext = try await fetcher.resolveRequestContext(
             manualCaptureOverride: manual,
             allowCachedCookieHeader: allowCachedCookieHeader,
+            selectedAccountID: selectedAccountID,
             timeout: context.webTimeout,
             logger: logger)
         let snapshot: ZoomMateUsageSnapshot

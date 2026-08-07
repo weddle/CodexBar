@@ -188,6 +188,14 @@ extension CodexBarCLI {
         browserDetection: BrowserDetection) async -> CookieRefreshResult
     {
         let provider = descriptor.id
+        // Provider-specific by design: ZoomMate multi-account requires explicit account selection.
+        if provider == .zoommate {
+            return await Self.refreshZoomMateCookie(
+                descriptor: descriptor,
+                config: config,
+                tokenContext: tokenContext,
+                browserDetection: browserDetection)
+        }
         if let result = Self.cookieRefreshSkipResult(descriptor: descriptor, config: config) {
             return result
         }
@@ -220,6 +228,217 @@ extension CodexBarCLI {
             case let .failure(error):
                 Self.cookieRefreshFailure(provider: provider, error: error)
             }
+        }
+    }
+    // Provider-specific by design: ZoomMate multi-account requires explicit account selection.
+    private static func refreshZoomMateCookie(
+        descriptor: ProviderDescriptor,
+        config: CodexBarConfig,
+        tokenContext: TokenAccountCLIContext,
+        browserDetection: BrowserDetection) async -> CookieRefreshResult
+    {
+        let providerConfig = config.providerConfig(for: .zoommate)
+        let selectedID = providerConfig?.zoomMateSelectedAccountID
+        let knownAccounts = providerConfig?.zoomMateKnownAccounts
+        let cookieSource = providerConfig?.cookieSource ?? .auto
+        guard cookieSource == .auto else {
+            return await Self.refreshZoomMateFallback(
+                descriptor: descriptor,
+                config: config,
+                tokenContext: tokenContext,
+                browserDetection: browserDetection)
+        }
+        let sessions: [ZoomMateCookieImporter.SessionInfo]
+        do {
+            sessions = try ZoomMateCookieImporter.importSessions(browserDetection: browserDetection)
+        } catch {
+            return CookieRefreshResult(
+                provider: descriptor.cli.name,
+                status: .failed,
+                message: error.localizedDescription)
+        }
+        let discoverySessions = sessions.map {
+            ZoomMateDiscoverySession(cookieHeaders: $0.cookieHeaders, sourceLabel: $0.sourceLabel)
+        }
+        let result = await ZoomMateAccountDiscoveryCoordinator.discover(
+            sessions: discoverySessions,
+            selectedAccountID: selectedID,
+            knownAccounts: knownAccounts,
+            transport: ProviderHTTPClient.shared)
+        if let selectedID {
+            return await Self.handleZoomMateSelected(
+                descriptor: descriptor,
+                config: config,
+                result: result,
+                selectedID: selectedID,
+                knownAccounts: knownAccounts)
+        }
+        return await Self.handleZoomMateNoSelection(
+            descriptor: descriptor,
+            config: config,
+            result: result)
+    }
+
+    private static func refreshZoomMateFallback(
+        descriptor: ProviderDescriptor,
+        config: CodexBarConfig,
+        tokenContext: TokenAccountCLIContext,
+        browserDetection: BrowserDetection) async -> CookieRefreshResult
+    {
+        await self.withCookieRefreshCacheSuppressed(
+            provider: .zoommate,
+            providerName: descriptor.cli.name)
+        {
+            let environment = tokenContext.environment(
+                base: ProcessInfo.processInfo.environment, provider: .zoommate, account: nil)
+            let context = ProviderFetchContext(
+                runtime: .cli,
+                sourceMode: .web,
+                includeCredits: false,
+                includeOptionalUsage: false,
+                webTimeout: 60,
+                webDebugDumpHTML: false,
+                verbose: false,
+                env: environment,
+                settings: tokenContext.settingsSnapshot(for: .zoommate, account: nil),
+                fetcher: tokenContext.fetcher(
+                    base: UsageFetcher(),
+                    provider: .zoommate,
+                    env: environment),
+                claudeFetcher: ClaudeUsageFetcher(browserDetection: browserDetection),
+                browserDetection: browserDetection)
+            let outcome = await descriptor.fetchOutcome(context: context)
+            return switch outcome.result {
+            case .success:
+                CookieRefreshResult(
+                    provider: descriptor.cli.name,
+                    status: .refreshed,
+                    message: "Browser cookie refreshed.")
+            case let .failure(error):
+                Self.cookieRefreshFailure(provider: .zoommate, error: error)
+            }
+        }
+    }
+
+    private static func handleZoomMateSelected(
+        descriptor: ProviderDescriptor,
+        config: CodexBarConfig,
+        result: ZoomMateDiscoveryResult,
+        selectedID: String,
+        knownAccounts: [ZoomMateKnownAccountConfig]?) async -> CookieRefreshResult
+    {
+        guard let candidate = result.candidates.first(where: {
+            $0.identityAliases.contains(where: { alias in
+                knownAccounts?.first(where: { $0.id == selectedID })?.identityAliases.contains(alias) ?? false
+            })
+        }) ?? result.resolvedCandidate else {
+            return CookieRefreshResult(
+                provider: descriptor.cli.name,
+                status: .failed,
+                message: "Selected ZoomMate account not found in Chrome. Open Settings to reselect.")
+        }
+        guard let account = knownAccounts?.first(where: { $0.id == selectedID })
+            ?? result.updatedKnownAccounts?.first(where: { $0.id == selectedID })
+        else {
+            return CookieRefreshResult(
+                provider: descriptor.cli.name,
+                status: .failed,
+                message: "Selected account not found.")
+        }
+        let previousEntry = ZoomMateScopedCookieStore.load(forAccountID: selectedID)
+        let expectedNew = ZoomMateScopedCookieStore.load(forAccountID: account.id)
+        let request = ZoomMateAccountSelection.AdoptionRequest(
+            candidate: candidate,
+            knownAccount: account,
+            catalog: result.updatedKnownAccounts,
+            selectedAccountID: account.id,
+            previousAccountID: nil,
+            previousExpected: previousEntry,
+            expectedNewEntry: expectedNew)
+        let outcome = await ZoomMateAccountSelection.adopt(
+            request: request,
+            persist: { providerConfig in
+                var newConfig = config
+                newConfig.setProviderConfig(providerConfig)
+                do {
+                    try CodexBarConfigStore().save(newConfig)
+                    return true
+                } catch { return false }
+            })
+        switch outcome {
+        case .adopted:
+            return CookieRefreshResult(
+                provider: descriptor.cli.name,
+                status: .refreshed,
+                message: "Browser cookie refreshed for selected account.")
+        default:
+            return CookieRefreshResult(
+                provider: descriptor.cli.name,
+                status: .failed,
+                message: "Failed to adopt selected account.")
+        }
+    }
+
+    private static func handleZoomMateNoSelection(
+        descriptor: ProviderDescriptor,
+        config: CodexBarConfig,
+        result: ZoomMateDiscoveryResult) async -> CookieRefreshResult
+    {
+        if result.candidates.count == 1,
+           let candidate = result.candidates.first,
+           let known = result.updatedKnownAccounts?.first(where: {
+               $0.identityAliases == candidate.identityAliases
+           })
+        {
+            return await self.withCookieRefreshCacheSuppressed(
+                provider: .zoommate, providerName: descriptor.cli.name)
+            {
+                let stored = ZoomMateScopedCookieStore.storeIfCurrent(
+                    candidate.cookieHeaders,
+                    forAccountID: known.id,
+                    expected: nil,
+                    sourceLabel: candidate.sourceLabel)
+                if !stored {
+                    return CookieRefreshResult(
+                        provider: descriptor.cli.name,
+                        status: .failed,
+                        message: "Failed to store cookie.")
+                }
+                var newConfig = config
+                var providerConfig = newConfig.providerConfig(for: .zoommate)
+                    ?? ProviderConfig(id: .zoommate)
+                providerConfig.zoomMateKnownAccounts = result.updatedKnownAccounts
+                providerConfig.zoomMateSelectedAccountID = known.id
+                newConfig.setProviderConfig(providerConfig)
+                do {
+                    try CodexBarConfigStore().save(newConfig)
+                    return CookieRefreshResult(
+                        provider: descriptor.cli.name,
+                        status: .refreshed,
+                        message: "Browser cookie refreshed and account auto-selected.")
+                } catch {
+                    return CookieRefreshResult(
+                        provider: descriptor.cli.name,
+                        status: .failed,
+                        message: "Failed to persist config.")
+                }
+            }
+        } else if result.candidates.count > 1 {
+            var newConfig = config
+            var providerConfig = newConfig.providerConfig(for: .zoommate)
+                ?? ProviderConfig(id: .zoommate)
+            providerConfig.zoomMateKnownAccounts = result.updatedKnownAccounts
+            newConfig.setProviderConfig(providerConfig)
+            try? CodexBarConfigStore().save(newConfig)
+            return CookieRefreshResult(
+                provider: descriptor.cli.name,
+                status: .failed,
+                message: ZoomMateUsageError.accountSelectionRequired.localizedDescription)
+        } else {
+            return CookieRefreshResult(
+                provider: descriptor.cli.name,
+                status: .failed,
+                message: "No ZoomMate accounts found.")
         }
     }
 

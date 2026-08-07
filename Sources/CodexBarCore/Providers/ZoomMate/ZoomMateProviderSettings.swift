@@ -3,10 +3,26 @@ import Foundation
 public struct ZoomMateProviderSettings: ProviderCookieSettings {
     public let cookieSource: ProviderCookieSource
     public let manualCookieHeader: String?
+    public let selectedAccountID: String?
+    public let knownAccounts: [ZoomMateKnownAccountConfig]?
 
     public init(cookieSource: ProviderCookieSource, manualCookieHeader: String?) {
         self.cookieSource = cookieSource
         self.manualCookieHeader = manualCookieHeader
+        self.selectedAccountID = nil
+        self.knownAccounts = nil
+    }
+
+    public init(
+        cookieSource: ProviderCookieSource,
+        manualCookieHeader: String?,
+        selectedAccountID: String?,
+        knownAccounts: [ZoomMateKnownAccountConfig]? = nil)
+    {
+        self.cookieSource = cookieSource
+        self.manualCookieHeader = manualCookieHeader
+        self.selectedAccountID = selectedAccountID
+        self.knownAccounts = knownAccounts
     }
 }
 

@@ -31,7 +31,23 @@ actor ZoomMateBearerTokenCache {
     struct Entry: Sendable {
         let token: String
         let accountEmail: String?
+        let accountUserID: String?
+        let accountDisplayName: String?
         let expiry: Date
+
+        init(
+            token: String,
+            accountEmail: String?,
+            accountUserID: String? = nil,
+            accountDisplayName: String? = nil,
+            expiry: Date)
+        {
+            self.token = token
+            self.accountEmail = accountEmail
+            self.accountUserID = accountUserID
+            self.accountDisplayName = accountDisplayName
+            self.expiry = expiry
+        }
     }
 
     private var entries: [String: Entry] = [:]
@@ -40,6 +56,26 @@ actor ZoomMateBearerTokenCache {
     static func key(forCookieHeaders cookieHeaders: ZoomMateCookieHeaders) -> String {
         let canonical = cookieHeaders.encodedForStorage() ?? ""
         let digest = SHA256.hash(data: Data(canonical.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Account-bound bearer key: SHA256("zoommate:bearer:v1\0" + accountID + "\0" + cookieHeaderHash).
+    /// When `accountID` is nil the legacy cookie-hash-only key is returned so the nil-selection
+    /// path remains unchanged until Stage C.
+    static func key(forAccountID accountID: String?, cookieHeaders: ZoomMateCookieHeaders) -> String {
+        guard let accountID, !accountID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return self.key(forCookieHeaders: cookieHeaders)
+        }
+        let cookieHash = self.key(forCookieHeaders: cookieHeaders)
+        let input = "zoommate:bearer:v1\0" + accountID + "\0" + cookieHash
+        let digest = SHA256.hash(data: Data(input.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Convenience for callers that have an accountID string.
+    static func key(forAccountID accountID: String, cookieHash: String) -> String {
+        let input = "zoommate:bearer:v1\0" + accountID + "\0" + cookieHash
+        let digest = SHA256.hash(data: Data(input.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -60,5 +96,9 @@ actor ZoomMateBearerTokenCache {
 
     func invalidate(forKey key: String) {
         self.entries[key] = nil
+    }
+
+    func clearAll() {
+        self.entries.removeAll()
     }
 }

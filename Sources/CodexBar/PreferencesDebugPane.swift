@@ -541,6 +541,7 @@ struct DebugPane: View {
 
     private func clearCookieCache() {
         let summary = CookieHeaderCache.clearAllDetailed()
+        ZoomMateReset.clearCaches()
         if summary.failedCount > 0 {
             self.cookieCacheStatus = "Cookie cache cleanup failed for \(summary.failedCount) "
                 + "operation\(summary.failedCount == 1 ? "" : "s")."

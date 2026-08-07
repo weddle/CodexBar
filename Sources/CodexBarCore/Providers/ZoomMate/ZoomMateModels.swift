@@ -9,6 +9,7 @@ public enum ZoomMateUsageError: LocalizedError, Sendable {
     case noCapture
     case noSession
     case invalidCredentials
+    case accountSelectionRequired
     case apiError(String)
     case parseFailed(String)
 
@@ -22,6 +23,9 @@ public enum ZoomMateUsageError: LocalizedError, Sendable {
                 "Sign in to zoommate.zoom.us in Chrome and refresh from CodexBar, or paste a cURL capture."
         case .invalidCredentials:
             "ZoomMate rejected the current credentials. Sign in again in Chrome or paste a fresh cURL capture."
+        case .accountSelectionRequired:
+            "Multiple ZoomMate accounts are available. " +
+                "Open CodexBar Settings → Providers → ZoomMate and select an account."
         case let .apiError(message):
             "ZoomMate API error: \(message)"
         case let .parseFailed(message):

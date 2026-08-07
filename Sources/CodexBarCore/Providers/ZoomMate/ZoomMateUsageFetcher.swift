@@ -63,16 +63,26 @@ public struct ZoomMateUsageFetcher: Sendable {
     }
 
     /// Result of `mintBearerToken`: the freshly-minted bearer JWT plus whatever identity
-    /// enrichment (currently just `email`) the same login bootstrap response happened to include
-    /// in its `data.user_profile` object. Modeled on the small multi-field result structs other
-    /// providers return from a single fetch (e.g. `ZoomMateCookieImporter.SessionInfo`).
+    /// enrichment (currently `email`, plus optional `user_id` and `display_name`) the same login
+    /// bootstrap response happened to include in its `data.user_profile` object. Modeled on the
+    /// small multi-field result structs other providers return from a single fetch (e.g.
+    /// `ZoomMateCookieImporter.SessionInfo`).
     public struct MintedToken: Sendable {
         public let bearerToken: String
         public let accountEmail: String?
+        public let accountUserID: String?
+        public let accountDisplayName: String?
 
-        public init(bearerToken: String, accountEmail: String?) {
+        public init(
+            bearerToken: String,
+            accountEmail: String?,
+            accountUserID: String? = nil,
+            accountDisplayName: String? = nil)
+        {
             self.bearerToken = bearerToken
             self.accountEmail = accountEmail
+            self.accountUserID = accountUserID
+            self.accountDisplayName = accountDisplayName
         }
     }
 
@@ -84,6 +94,7 @@ public struct ZoomMateUsageFetcher: Sendable {
 
     public func fetch(
         manualCaptureOverride: String? = nil,
+        selectedAccountID: String? = nil,
         timeout: TimeInterval = 15,
         logger: (@Sendable (String) -> Void)? = nil,
         now: Date = Date(),
@@ -92,6 +103,7 @@ public struct ZoomMateUsageFetcher: Sendable {
         let log: @Sendable (String) -> Void = { msg in logger?("[zoommate] \(msg)") }
         let context = try await self.resolveRequestContext(
             manualCaptureOverride: manualCaptureOverride,
+            selectedAccountID: selectedAccountID,
             timeout: timeout,
             logger: log,
             transport: transport)
@@ -262,7 +274,16 @@ public struct ZoomMateUsageFetcher: Sendable {
                 throw ZoomMateUsageError.parseFailed("Missing nak in login bootstrap response.")
             }
             let email = envelope.data?.userProfile?.email?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return MintedToken(bearerToken: nak, accountEmail: (email?.isEmpty ?? true) ? nil : email)
+            let cleanedEmail = (email?.isEmpty ?? true) ? nil : email
+            let userID = envelope.data?.userProfile?.userID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanedUserID = (userID?.isEmpty ?? true) ? nil : userID
+            let displayName = envelope.data?.userProfile?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanedDisplayName = (displayName?.isEmpty ?? true) ? nil : displayName
+            return MintedToken(
+                bearerToken: nak,
+                accountEmail: cleanedEmail,
+                accountUserID: cleanedUserID,
+                accountDisplayName: cleanedDisplayName)
         } catch let error as ZoomMateUsageError {
             throw error
         } catch {
@@ -273,6 +294,7 @@ public struct ZoomMateUsageFetcher: Sendable {
     func resolveRequestContext(
         manualCaptureOverride: String?,
         allowCachedCookieHeader: Bool = true,
+        selectedAccountID: String? = nil,
         timeout: TimeInterval,
         logger: (@Sendable (String) -> Void)?,
         cache: ZoomMateBearerTokenCache = .shared,
@@ -291,19 +313,28 @@ public struct ZoomMateUsageFetcher: Sendable {
         // is gated behind user-initiated contexts (`BrowserCookieAccessGate`) to avoid Keychain
         // prompts, so background refreshes and the bundled CLI must be able to run entirely from
         // the last validated session instead of rereading the browser.
-        if allowCachedCookieHeader,
-           let cached = CookieHeaderCache.load(provider: .zoommate),
-           let cookieHeaders = ZoomMateCookieHeaders.decodeFromStorage(cached.cookieHeader),
-           !cookieHeaders.isEmpty
-        {
-            logger?("[zoommate] Using cached cookie headers from \(cached.sourceLabel)")
-            return try await Self.requestContext(
-                forCookieHeaders: cookieHeaders,
-                persistingValidatedHeaderAs: nil,
-                cache: cache,
-                timeout: timeout,
-                transport: transport,
-                logger: logger)
+        if allowCachedCookieHeader {
+            let cached: CookieHeaderCache.Entry? = if let selected = selectedAccountID?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !selected.isEmpty
+            {
+                CookieHeaderCache.load(provider: .zoommate, scope: .providerVariant(selected))
+            } else {
+                CookieHeaderCache.load(provider: .zoommate)
+            }
+            if let cached,
+               let cookieHeaders = ZoomMateCookieHeaders.decodeFromStorage(cached.cookieHeader),
+               !cookieHeaders.isEmpty
+            {
+                logger?("[zoommate] Using cached cookie headers from \(cached.sourceLabel)")
+                return try await Self.requestContext(
+                    forCookieHeaders: cookieHeaders,
+                    persistingValidatedHeaderAs: nil,
+                    selectedAccountID: selectedAccountID,
+                    cache: cache,
+                    timeout: timeout,
+                    transport: transport,
+                    logger: logger)
+            }
         }
 
         let sessions = try ZoomMateCookieImporter.importSessions(
@@ -311,6 +342,7 @@ public struct ZoomMateUsageFetcher: Sendable {
             logger: logger)
         return try await Self.requestContext(
             forCookieSessions: sessions,
+            selectedAccountID: selectedAccountID,
             cache: cache,
             timeout: timeout,
             transport: transport,
@@ -326,19 +358,20 @@ public struct ZoomMateUsageFetcher: Sendable {
     /// being hidden by another profile. Only the first successfully minted session is persisted.
     static func requestContext(
         forCookieSessions sessions: [ZoomMateCookieImporter.SessionInfo],
+        selectedAccountID: String? = nil,
         cache: ZoomMateBearerTokenCache = .shared,
         timeout: TimeInterval,
         transport: any ProviderHTTPTransport = ProviderHTTPClient.shared,
         logger: (@Sendable (String) -> Void)?) async throws -> RequestContext
     {
         guard !sessions.isEmpty else { throw ZoomMateUsageError.noSession }
-
         for session in sessions {
             logger?("[zoommate] Trying cookies from \(session.sourceLabel)")
             do {
                 return try await self.requestContext(
                     forCookieHeaders: session.cookieHeaders,
                     persistingValidatedHeaderAs: session.sourceLabel,
+                    selectedAccountID: selectedAccountID,
                     cache: cache,
                     timeout: timeout,
                     transport: transport,
@@ -360,6 +393,7 @@ public struct ZoomMateUsageFetcher: Sendable {
     static func requestContext(
         forCookieHeaders cookieHeaders: ZoomMateCookieHeaders,
         persistingValidatedHeaderAs sourceLabel: String?,
+        selectedAccountID: String? = nil,
         cache: ZoomMateBearerTokenCache = .shared,
         timeout: TimeInterval,
         transport: any ProviderHTTPTransport = ProviderHTTPClient.shared,
@@ -367,21 +401,30 @@ public struct ZoomMateUsageFetcher: Sendable {
     {
         let minted = try await Self.cachedOrMintedToken(
             cookieHeaders: cookieHeaders,
+            selectedAccountID: selectedAccountID,
             cache: cache,
             timeout: timeout,
             transport: transport,
             logger: logger)
         if let sourceLabel, let encodedCookieHeaders = cookieHeaders.encodedForStorage() {
-            CookieHeaderCache.store(
-                provider: .zoommate,
-                cookieHeader: encodedCookieHeaders,
-                sourceLabel: sourceLabel)
+            if let selected = selectedAccountID?.trimmingCharacters(in: .whitespacesAndNewlines), !selected.isEmpty {
+                CookieHeaderCache.store(
+                    provider: .zoommate,
+                    scope: .providerVariant(selected),
+                    cookieHeader: encodedCookieHeaders,
+                    sourceLabel: sourceLabel)
+            } else {
+                CookieHeaderCache.store(
+                    provider: .zoommate,
+                    cookieHeader: encodedCookieHeaders,
+                    sourceLabel: sourceLabel)
+            }
         }
         return RequestContext(
             authorization: Self.bearerHeaderValue(from: minted.bearerToken),
             cookieHeaders: cookieHeaders,
             accountEmail: minted.accountEmail,
-            cacheKey: ZoomMateBearerTokenCache.key(forCookieHeaders: cookieHeaders))
+            cacheKey: ZoomMateBearerTokenCache.key(forAccountID: selectedAccountID, cookieHeaders: cookieHeaders))
     }
     #endif
 
@@ -391,15 +434,20 @@ public struct ZoomMateUsageFetcher: Sendable {
     /// risk serving an undatable (possibly expired) token.
     static func cachedOrMintedToken(
         cookieHeaders: ZoomMateCookieHeaders,
+        selectedAccountID: String? = nil,
         cache: ZoomMateBearerTokenCache,
         timeout: TimeInterval,
         transport: any ProviderHTTPTransport,
         logger: (@Sendable (String) -> Void)?) async throws -> MintedToken
     {
-        let cacheKey = ZoomMateBearerTokenCache.key(forCookieHeaders: cookieHeaders)
+        let cacheKey = ZoomMateBearerTokenCache.key(forAccountID: selectedAccountID, cookieHeaders: cookieHeaders)
         if let entry = await cache.validEntry(forKey: cacheKey, now: Date()) {
             logger?("[zoommate] Reusing cached bearer token")
-            return MintedToken(bearerToken: entry.token, accountEmail: entry.accountEmail)
+            return MintedToken(
+                bearerToken: entry.token,
+                accountEmail: entry.accountEmail,
+                accountUserID: entry.accountUserID,
+                accountDisplayName: entry.accountDisplayName)
         }
         let minted = try await Self.mintBearerToken(
             cookieHeaders: cookieHeaders,
@@ -410,6 +458,8 @@ public struct ZoomMateUsageFetcher: Sendable {
                 ZoomMateBearerTokenCache.Entry(
                     token: minted.bearerToken,
                     accountEmail: minted.accountEmail,
+                    accountUserID: minted.accountUserID,
+                    accountDisplayName: minted.accountDisplayName,
                     expiry: expiry),
                 forKey: cacheKey)
             logger?("[zoommate] Minted fresh bearer token via cookie session (cached until expiry)")
@@ -530,13 +580,22 @@ public struct ZoomMateUsageFetcher: Sendable {
     }
 
     /// Shape of ZoomMate's cookie-to-token bootstrap response (`GET .../login/?continue=...`).
-    /// `data.nak` (the freshly-minted bearer JWT) is required; `data.user_profile.email` is
-    /// decoded as an optional identity-enrichment nice-to-have (never required — a missing/absent
-    /// `user_profile` or `email` must never fail the mint). The rest of the payload (permissions,
-    /// cluster config, etc.) is ignored.
+    /// `data.nak` (the freshly-minted bearer JWT) is required; `data.user_profile` fields
+    /// (`user_id`, `email`, `display_name`) are decoded as optional identity-enrichment
+    /// nice-to-haves (never required — a missing/absent `user_profile` or any of its fields
+    /// must never fail the mint). The rest of the payload (permissions, cluster config, etc.)
+    /// is ignored.
     private struct LoginBootstrapEnvelope: Decodable {
         struct UserProfile: Decodable {
             let email: String?
+            let userID: String?
+            let displayName: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case email
+                case userID = "user_id"
+                case displayName = "display_name"
+            }
         }
 
         struct DataBox: Decodable {

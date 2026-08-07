@@ -7,6 +7,10 @@ import Testing
 /// cached header without rereading the browser. Modeled on `PerplexityCookieCacheTests`.
 @Suite(.serialized)
 struct ZoomMateCookieCacheTests {
+    init() {
+        CookieHeaderCache.resetDisplayCacheForTesting()
+    }
+
     private static let cachedHeader = "_zm_ssid=fake-session-value; cf_clearance=fake-clearance-value"
     private static let cachedHeaders = ZoomMateCookieHeaders(headersByHost: [
         "ai.zoom.us": cachedHeader,
