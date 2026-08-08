@@ -74,8 +74,14 @@ public enum AppGroupSupport {
         fileManager: FileManager = .default)
         -> UserDefaults?
     {
-        guard self.currentContainerURL(bundleID: bundleID, fileManager: fileManager) != nil else { return nil }
+        guard !self.appGroupAccessDisabled,
+              self.currentContainerURL(bundleID: bundleID, fileManager: fileManager) != nil
+        else { return nil }
         return UserDefaults(suiteName: self.currentGroupID(for: bundleID))
+    }
+
+    private static var appGroupAccessDisabled: Bool {
+        ProcessInfo.processInfo.environment["CODEXBAR_DISABLE_APP_GROUP_ACCESS"] == "1"
     }
 
     public static func currentContainerURL(
@@ -83,8 +89,9 @@ public enum AppGroupSupport {
         fileManager: FileManager = .default)
         -> URL?
     {
+        guard !self.appGroupAccessDisabled else { return nil }
         #if os(macOS)
-        fileManager.containerURL(forSecurityApplicationGroupIdentifier: self.currentGroupID(for: bundleID))
+        return fileManager.containerURL(forSecurityApplicationGroupIdentifier: self.currentGroupID(for: bundleID))
         #else
         nil
         #endif

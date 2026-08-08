@@ -152,27 +152,27 @@ public enum ZoomMateAccountDiscoveryCoordinator {
         let orderMap: [String: Int] = Dictionary(uniqueKeysWithValues: orderedHashes.enumerated().map { ($1, $0) })
         classified.sort { (orderMap[$0.cookieHash] ?? 0) < (orderMap[$1.cookieHash] ?? 0) }
         let validCandidates = classified.compactMap(\.candidate)
-        let deduped = ZoomMateAccountDeduplication.deduplicated(validCandidates)
+        let dedupedCandidates = ZoomMateAccountDeduplication.deduplicated(validCandidates)
         let validCount = classified.count(where: { $0.classification == .valid })
         let invalidCount = classified.count(where: { $0.classification == .invalidCredentials })
         let tempCount = classified.count(where: { $0.classification == .temporarilyUnavailable })
         let identityUnavailableCount = classified.count(where: { $0.classification == .identityUnavailable })
-        let isComplete = tempCount == 0
-        let updatedKnown = ZoomMateAccountCatalog.updatedKnownAccounts(
+        let resolution = ZoomMateAccountResolver.resolve(
+            candidates: dedupedCandidates,
             existing: knownAccounts,
             selectedAccountID: selectedAccountID,
-            discovered: deduped,
-            isCompleteDiscovery: isComplete)
-        let (resolvedCandidate, resolvedKnown) = Self.resolveSelection(
-            selectedAccountID: selectedAccountID,
-            knownAccounts: updatedKnown ?? knownAccounts,
-            candidates: deduped)
-        let selectionRequired = selectedAccountID == nil && deduped.count > 1
+            isCompleteDiscovery: tempCount == 0,
+            unresolvedIdentityCount: identityUnavailableCount)
+        let resolvedCandidates = resolution.resolvedAccounts.map(\.candidate)
+        let resolvedSelection = resolution.selectedAccount
+        let selectedKnown = resolution.updatedKnownAccounts.first { $0.id == selectedAccountID }
+        let selectionRequired = selectedAccountID == nil && resolution.updatedKnownAccounts.count > 1
+        let isComplete = resolution.isCompleteDiscovery
         return ZoomMateDiscoveryResult(
-            candidates: deduped,
-            updatedKnownAccounts: updatedKnown,
-            resolvedCandidate: resolvedCandidate,
-            resolvedKnownAccount: resolvedKnown,
+            candidates: resolvedCandidates,
+            updatedKnownAccounts: resolution.updatedKnownAccounts,
+            resolvedCandidate: resolvedSelection?.candidate,
+            resolvedKnownAccount: resolvedSelection?.account ?? selectedKnown,
             selectionRequired: selectionRequired,
             isCompleteDiscovery: isComplete,
             diagnostics: ZoomMateDiscoveryResult.Diagnostics(

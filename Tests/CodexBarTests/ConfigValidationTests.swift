@@ -473,4 +473,34 @@ struct ConfigValidationTests {
             .appendingPathComponent(".codexbar", isDirectory: true)
             .appendingPathComponent("config.json")
     }
+
+    @Test
+    func `config mutation exposes durable revision and rejects stale writer`() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codexbar-config-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CodexBarConfigStore(fileURL: directory.appendingPathComponent("config.json"))
+        _ = try store.mutateLatest { config in
+            config.setProviderConfig(ProviderConfig(id: .zoommate, enabled: true))
+        }
+        let base = try store.snapshotForMutation()
+        let result = try store.mutateLatest { config in
+            var provider = config.providerConfig(for: .zoommate) ?? ProviderConfig(id: .zoommate)
+            provider.cookieHeader = "sentinel"
+            config.setProviderConfig(provider)
+        }
+        guard case let .durable(snapshot, _) = result else {
+            Issue.record("expected durable mutation")
+            return
+        }
+        let stale = try store.mutateIfCurrent(expected: base.revision) { config in
+            config.setProviderConfig(ProviderConfig(id: .claude, enabled: true))
+        }
+        guard case .stale = stale else {
+            Issue.record("expected stale mutation")
+            return
+        }
+        #expect(snapshot.revision != base.revision)
+        #expect(try store.load()?.providerConfig(for: .zoommate)?.cookieHeader == "sentinel")
+    }
 }

@@ -1,4 +1,37 @@
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
+#if os(macOS) || os(Linux)
+import Darwin
+#endif
+
+public struct CodexBarConfigRevision: Sendable, Equatable, Hashable {
+    fileprivate let rawValue: String
+}
+
+public struct CodexBarCredentialNamespace: Sendable, Hashable {
+    fileprivate let rawValue: String
+}
+
+public struct CodexBarConfigSnapshot: Sendable {
+    public let config: CodexBarConfig
+    public let encodedData: Data
+    public let revision: CodexBarConfigRevision
+
+    fileprivate init(config: CodexBarConfig, encodedData: Data, revision: CodexBarConfigRevision) {
+        self.config = config
+        self.encodedData = encodedData
+        self.revision = revision
+    }
+}
+
+public enum CodexBarConfigMutationResult<Value: Sendable>: Sendable {
+    case durable(snapshot: CodexBarConfigSnapshot, value: Value)
+    case stale
+}
 
 public enum CodexBarConfigStoreError: LocalizedError {
     case invalidURL
@@ -48,6 +81,94 @@ public struct CodexBarConfigStore: @unchecked Sendable {
         let config = CodexBarConfig.makeDefault()
         try self.save(config)
         return config
+    }
+
+    public var credentialNamespace: CodexBarCredentialNamespace {
+        let canonical = self.fileURL.standardizedFileURL.path
+        return CodexBarCredentialNamespace(rawValue: Self.sha256Hex(
+            "codexbar:credential-namespace:v1\0" + canonical))
+    }
+
+    public func snapshotForMutation() throws -> CodexBarConfigSnapshot {
+        try self.withFileLock {
+            try self.snapshotUnlocked()
+        }
+    }
+
+    public func mutateLatest<Value: Sendable>(
+        _ mutate: (inout CodexBarConfig) throws -> Value) throws -> CodexBarConfigMutationResult<Value>
+    {
+        try self.withFileLock {
+            var config = try self.load() ?? CodexBarConfig.makeDefault()
+            let value = try mutate(&config)
+            let data = try self.encodedData(for: config)
+            try self.saveEncodedData(data)
+            return .durable(
+                snapshot: self.snapshot(config: config, encodedData: data),
+                value: value)
+        }
+    }
+
+    public func mutateIfCurrent<Value: Sendable>(
+        expected: CodexBarConfigRevision,
+        _ mutate: (inout CodexBarConfig) throws -> Value) throws -> CodexBarConfigMutationResult<Value>
+    {
+        try self.withFileLock {
+            guard let current = try self.load(), try self.snapshotUnlocked().revision == expected else {
+                return .stale
+            }
+            var config = current
+            let value = try mutate(&config)
+            let data = try self.encodedData(for: config)
+            try self.saveEncodedData(data)
+            return .durable(
+                snapshot: self.snapshot(config: config, encodedData: data),
+                value: value)
+        }
+    }
+
+    private func snapshotUnlocked() throws -> CodexBarConfigSnapshot {
+        guard let config = try self.load() else {
+            let config = CodexBarConfig.makeDefault()
+            let data = try self.encodedData(for: config)
+            return self.snapshot(config: config, encodedData: data)
+        }
+        let data = try Data(contentsOf: self.fileURL)
+        return self.snapshot(config: config, encodedData: data)
+    }
+
+    private func snapshot(config: CodexBarConfig, encodedData: Data) -> CodexBarConfigSnapshot {
+        CodexBarConfigSnapshot(
+            config: config,
+            encodedData: encodedData,
+            revision: CodexBarConfigRevision(rawValue: Self.sha256Hex(
+                Data("codexbar:config-revision:v1\0present\0".utf8) + encodedData)))
+    }
+
+    private func withFileLock<Value>(_ body: () throws -> Value) throws -> Value {
+        let lockURL = self.fileURL.appendingPathExtension("lock")
+        let directory = lockURL.deletingLastPathComponent()
+        try self.fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        if !self.fileManager.fileExists(atPath: lockURL.path) {
+            self.fileManager.createFile(atPath: lockURL.path, contents: nil)
+        }
+        let handle = try FileHandle(forUpdating: lockURL)
+        defer { try? handle.close() }
+        #if os(macOS) || os(Linux)
+        guard flock(handle.fileDescriptor, LOCK_EX) == 0 else {
+            throw CodexBarConfigStoreError.invalidURL
+        }
+        defer { _ = flock(handle.fileDescriptor, LOCK_UN) }
+        #endif
+        return try body()
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func sha256Hex(_ string: String) -> String {
+        SHA256.hash(data: Data(string.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     public func save(_ config: CodexBarConfig) throws {

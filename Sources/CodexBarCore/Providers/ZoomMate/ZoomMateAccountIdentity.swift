@@ -428,3 +428,301 @@ public enum ZoomMateAccountCatalog {
         return ordered
     }
 }
+
+// MARK: - Authoritative resolver
+
+public struct ZoomMateResolvedAccount: Sendable, Equatable {
+    public let account: ZoomMateKnownAccountConfig
+    public let candidate: ZoomMateDiscoveredCandidate
+}
+
+public struct ZoomMateAccountResolution: Sendable, Equatable {
+    public let resolvedAccounts: [ZoomMateResolvedAccount]
+    public let updatedKnownAccounts: [ZoomMateKnownAccountConfig]
+    public let selectedAccount: ZoomMateResolvedAccount?
+    public let isCompleteDiscovery: Bool
+    public let ambiguousCandidateCount: Int
+}
+
+public enum ZoomMateIdentityVerdict: Sendable, Equatable {
+    case valid
+    case identityUnavailable
+    case ambiguous
+    case mismatch
+}
+
+public struct ZoomMateSelectedAccountContext: Sendable {
+    public let account: ZoomMateKnownAccountConfig
+    fileprivate let componentUsersByEmail: [String: Set<String>]
+}
+
+public struct ZoomMateSelectableAccount: Sendable, Equatable {
+    public let account: ZoomMateKnownAccountConfig
+    fileprivate let identityAliases: Set<String>
+
+    fileprivate init(account: ZoomMateKnownAccountConfig) {
+        self.account = account
+        self.identityAliases = Set(account.identityAliases)
+    }
+}
+
+public enum ZoomMateKnownAccountCatalogState: Sendable, Equatable {
+    case absent
+    case valid([ZoomMateKnownAccountConfig])
+    case invalid
+}
+
+public struct ZoomMatePersistedAccountState: Sendable, Equatable {
+    public let selectedAccountID: String?
+    public let catalog: ZoomMateKnownAccountCatalogState
+    public let resetPending: Bool
+    public let credentialGeneration: Int64
+    public let isStructurallyValid: Bool
+
+    public init(
+        selectedAccountID: String?,
+        catalog: ZoomMateKnownAccountCatalogState,
+        resetPending: Bool = false,
+        credentialGeneration: Int64 = 0,
+        isStructurallyValid: Bool? = nil)
+    {
+        self.selectedAccountID = selectedAccountID
+        self.catalog = catalog
+        self.resetPending = resetPending
+        self.credentialGeneration = credentialGeneration
+        self.isStructurallyValid = isStructurallyValid ?? Self.validate(
+            selectedAccountID: selectedAccountID,
+            catalog: catalog,
+            resetPending: resetPending,
+            credentialGeneration: credentialGeneration)
+    }
+
+    private static func validate(
+        selectedAccountID: String?,
+        catalog: ZoomMateKnownAccountCatalogState,
+        resetPending: Bool,
+        credentialGeneration: Int64) -> Bool
+    {
+        guard credentialGeneration >= 0, credentialGeneration < Int64.max else { return false }
+        switch catalog {
+        case .absent:
+            return selectedAccountID == nil && !resetPending
+        case .invalid:
+            return false
+        case let .valid(accounts):
+            guard accounts.allSatisfy({ !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+                return false
+            }
+            if let selectedAccountID {
+                return accounts.contains { $0.id == selectedAccountID }
+            }
+            return true
+        }
+    }
+}
+
+public enum ZoomMateAccountResolver {
+    public static func resolve(
+        candidates: [ZoomMateDiscoveredCandidate],
+        existing: [ZoomMateKnownAccountConfig]?,
+        selectedAccountID: String?,
+        isCompleteDiscovery: Bool,
+        unresolvedIdentityCount: Int = 0,
+        preferredCookieHash: String? = nil,
+        makeID: (Set<String>) -> String = { used in
+            var id = UUID().uuidString
+            while used.contains(id) {
+                id = UUID().uuidString
+            }
+            return id
+        }) -> ZoomMateAccountResolution
+    {
+        let catalog = existing ?? []
+        let usedIDs = Set(catalog.map(\.id).filter { !$0.isEmpty } + [selectedAccountID].compactMap(\.self))
+        let validCatalog = catalog.filter(Self.isWellFormed)
+        let allRecords = validCatalog + candidates.map { ZoomMateKnownAccountConfig(
+            id: "",
+            identityAliases: $0.identityAliases,
+            displayLabel: $0.displayLabel) }
+        let componentUsers = Self.emailComponents(in: allRecords)
+        var mutableCatalog = validCatalog
+        var resolved: [ZoomMateResolvedAccount] = []
+        var matchedIDs = Set<String>()
+        var ambiguous = 0
+        var allocatedIDs = usedIDs
+
+        for candidate in candidates {
+            guard Self.isWellFormed(candidate) else {
+                ambiguous += 1
+                continue
+            }
+            let verdict = Self.matchingAccount(
+                aliases: candidate.identityAliases,
+                accounts: mutableCatalog,
+                componentUsers: componentUsers)
+            switch verdict {
+            case let .match(index):
+                let old = mutableCatalog[index]
+                let merged = ZoomMateKnownAccountConfig(
+                    id: old.id,
+                    identityAliases: Self.mergeAliases(old.identityAliases, candidate.identityAliases),
+                    displayLabel: candidate.displayLabel)
+                mutableCatalog[index] = merged
+                matchedIDs.insert(old.id)
+                resolved.append(ZoomMateResolvedAccount(account: merged, candidate: candidate))
+            case .valid, .ambiguous, .unavailable, .mismatch:
+                ambiguous += 1
+            case .none:
+                let id = makeID(allocatedIDs)
+                guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !allocatedIDs.contains(id) else {
+                    ambiguous += 1
+                    continue
+                }
+                allocatedIDs.insert(id)
+                let account = ZoomMateKnownAccountConfig(
+                    id: id,
+                    identityAliases: candidate.identityAliases,
+                    displayLabel: candidate.displayLabel)
+                mutableCatalog.append(account)
+                matchedIDs.insert(id)
+                resolved.append(ZoomMateResolvedAccount(account: account, candidate: candidate))
+            }
+        }
+
+        if isCompleteDiscovery, unresolvedIdentityCount == 0, ambiguous == 0 {
+            mutableCatalog = mutableCatalog.filter { matchedIDs.contains($0.id) || $0.id == selectedAccountID }
+        }
+        let selected = resolved.first { $0.account.id == selectedAccountID }
+        return ZoomMateAccountResolution(
+            resolvedAccounts: resolved,
+            updatedKnownAccounts: mutableCatalog,
+            selectedAccount: selected,
+            isCompleteDiscovery: isCompleteDiscovery && unresolvedIdentityCount == 0 && ambiguous == 0,
+            ambiguousCandidateCount: ambiguous)
+    }
+
+    static func selectedContext(
+        accountID: String,
+        catalog: [ZoomMateKnownAccountConfig]) -> ZoomMateSelectedAccountContext?
+    {
+        guard let account = catalog.first(where: { $0.id == accountID }), isWellFormed(account) else { return nil }
+        return ZoomMateSelectedAccountContext(
+            account: account,
+            componentUsersByEmail: Self.emailComponents(in: catalog))
+    }
+
+    public static func selectableAccounts(in catalog: [ZoomMateKnownAccountConfig]) -> [ZoomMateSelectableAccount] {
+        catalog.filter(self.isWellFormed).map(ZoomMateSelectableAccount.init)
+    }
+
+    static func revalidate(_ choice: ZoomMateSelectableAccount, in catalog: [ZoomMateKnownAccountConfig]) -> Bool {
+        guard let account = catalog.first(where: { $0.id == choice.account.id }),
+              isWellFormed(account) else { return false }
+        return Set(account.identityAliases) == choice.identityAliases
+    }
+
+    static func verify(
+        candidateAliases: [String],
+        against selected: ZoomMateSelectedAccountContext) -> ZoomMateIdentityVerdict
+    {
+        guard self.isWellFormed(candidateAliases) else { return .identityUnavailable }
+        switch self.aliasMatch(candidateAliases, selected.account.identityAliases) {
+        case .valid, .match:
+            return .valid
+        case .ambiguous:
+            return .ambiguous
+        case .mismatch, .none, .unavailable:
+            return .mismatch
+        }
+    }
+
+    private enum Match {
+        case match(Int)
+        case valid
+        case none
+        case ambiguous
+        case unavailable
+        case mismatch
+    }
+
+    private static func matchingAccount(
+        aliases: [String],
+        accounts: [ZoomMateKnownAccountConfig],
+        componentUsers: [String: Set<String>]) -> Match
+    {
+        let users = Set(aliases.filter { $0.hasPrefix("v1:user:") })
+        let emails = Set(aliases.filter { $0.hasPrefix("v1:email:") })
+        if users.count > 1 || (users.isEmpty && emails.isEmpty) { return .unavailable }
+        if let index = accounts
+            .firstIndex(where: { Set($0.identityAliases.filter { $0.hasPrefix("v1:user:") }) == users && !users.isEmpty
+            })
+        {
+            let accountUsers = Set(accounts[index].identityAliases.filter { $0.hasPrefix("v1:user:") })
+            if accountUsers != users { return .mismatch }
+            return .match(index)
+        }
+        guard users.isEmpty else { return .none }
+        let componentUsers = Set(emails.flatMap { componentUsers[$0] ?? [] })
+        guard componentUsers.count <= 1 else { return .ambiguous }
+        if let index = accounts.firstIndex(where: {
+            let accountEmails = Set($0.identityAliases.filter { $0.hasPrefix("v1:email:") })
+            return !accountEmails.isDisjoint(with: emails)
+        }) {
+            return .match(index)
+        }
+        return .none
+    }
+
+    private static func aliasMatch(_ lhs: [String], _ rhs: [String]) -> Match {
+        let lUsers = Set(lhs.filter { $0.hasPrefix("v1:user:") })
+        let rUsers = Set(rhs.filter { $0.hasPrefix("v1:user:") })
+        guard lUsers.count <= 1, rUsers.count <= 1 else { return .mismatch }
+        if !lUsers.isEmpty && !rUsers.isEmpty { return lUsers == rUsers ? .valid : .mismatch }
+        return Set(lhs).isDisjoint(with: Set(rhs)) ? .mismatch : .valid
+    }
+
+    private static func isWellFormed(_ candidate: ZoomMateDiscoveredCandidate) -> Bool {
+        self.isWellFormed(candidate.identityAliases)
+    }
+
+    private static func isWellFormed(_ account: ZoomMateKnownAccountConfig) -> Bool {
+        !account.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && self
+            .isWellFormed(account.identityAliases)
+    }
+
+    private static func isWellFormed(_ aliases: [String]) -> Bool {
+        let users = aliases.filter { $0.hasPrefix("v1:user:") }
+        let emails = aliases.filter { $0.hasPrefix("v1:email:") }
+        return users.count == 1 || users.isEmpty && !emails.isEmpty
+    }
+
+    private static func emailComponents(in records: [ZoomMateKnownAccountConfig]) -> [String: Set<String>] {
+        var graph: [String: Set<String>] = [:]
+        for record in records {
+            let emails = record.identityAliases.filter { $0.hasPrefix("v1:email:") }
+            for email in emails {
+                graph[email, default: []].formUnion(emails)
+            }
+        }
+        var result: [String: Set<String>] = [:]
+        for email in graph.keys {
+            var seen = Set<String>()
+            var pending = [email]
+            while let current = pending.popLast(), seen.insert(current).inserted {
+                pending.append(contentsOf: graph[current] ?? [])
+            }
+            result[email] = Set(records.filter {
+                !Set($0.identityAliases.filter { $0.hasPrefix("v1:email:") }).isDisjoint(with: seen)
+            }.flatMap { $0.identityAliases.filter { $0.hasPrefix("v1:user:") } })
+        }
+        return result
+    }
+
+    private static func mergeAliases(_ old: [String], _ new: [String]) -> [String] {
+        var result = old
+        for alias in new where !result.contains(alias) {
+            result.append(alias)
+        }
+        return result
+    }
+}

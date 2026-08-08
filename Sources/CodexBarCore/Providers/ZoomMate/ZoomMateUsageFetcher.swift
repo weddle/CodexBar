@@ -307,16 +307,15 @@ public struct ZoomMateUsageFetcher: Sendable {
             logger?("[zoommate] Using manual cURL capture")
             return override
         }
+        let normalizedSelectedID = selectedAccountID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSelectedAccount = !(normalizedSelectedID?.isEmpty ?? true)
 
         #if os(macOS)
         // Cached host-scoped cookie headers first (Perplexity/OpenCode precedent): Chrome's cookie decryption
-        // is gated behind user-initiated contexts (`BrowserCookieAccessGate`) to avoid Keychain
-        // prompts, so background refreshes and the bundled CLI must be able to run entirely from
-        // the last validated session instead of rereading the browser.
+        // Background selected-account fetches are strictly scoped. A cache miss is
+        // selected-account-unavailable, never permission to try another Chrome session.
         if allowCachedCookieHeader {
-            let cached: CookieHeaderCache.Entry? = if let selected = selectedAccountID?
-                .trimmingCharacters(in: .whitespacesAndNewlines), !selected.isEmpty
-            {
+            let cached: CookieHeaderCache.Entry? = if hasSelectedAccount, let selected = normalizedSelectedID {
                 CookieHeaderCache.load(provider: .zoommate, scope: .providerVariant(selected))
             } else {
                 CookieHeaderCache.load(provider: .zoommate)
@@ -325,16 +324,19 @@ public struct ZoomMateUsageFetcher: Sendable {
                let cookieHeaders = ZoomMateCookieHeaders.decodeFromStorage(cached.cookieHeader),
                !cookieHeaders.isEmpty
             {
-                logger?("[zoommate] Using cached cookie headers from \(cached.sourceLabel)")
+                logger?("[zoommate] Using cached cookie headers")
                 return try await Self.requestContext(
                     forCookieHeaders: cookieHeaders,
                     persistingValidatedHeaderAs: nil,
-                    selectedAccountID: selectedAccountID,
+                    selectedAccountID: normalizedSelectedID,
                     cache: cache,
                     timeout: timeout,
                     transport: transport,
                     logger: logger)
             }
+        }
+        if hasSelectedAccount {
+            throw ZoomMateUsageError.noSession
         }
 
         let sessions = try ZoomMateCookieImporter.importSessions(
@@ -406,18 +408,18 @@ public struct ZoomMateUsageFetcher: Sendable {
             timeout: timeout,
             transport: transport,
             logger: logger)
-        if let sourceLabel, let encodedCookieHeaders = cookieHeaders.encodedForStorage() {
+        if sourceLabel != nil, let encodedCookieHeaders = cookieHeaders.encodedForStorage() {
             if let selected = selectedAccountID?.trimmingCharacters(in: .whitespacesAndNewlines), !selected.isEmpty {
                 CookieHeaderCache.store(
                     provider: .zoommate,
                     scope: .providerVariant(selected),
                     cookieHeader: encodedCookieHeaders,
-                    sourceLabel: sourceLabel)
+                    sourceLabel: "Chrome")
             } else {
                 CookieHeaderCache.store(
                     provider: .zoommate,
                     cookieHeader: encodedCookieHeaders,
-                    sourceLabel: sourceLabel)
+                    sourceLabel: "Chrome")
             }
         }
         return RequestContext(

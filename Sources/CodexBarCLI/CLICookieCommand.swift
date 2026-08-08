@@ -29,11 +29,13 @@ extension CodexBarCLI {
         }
 
         let config = Self.loadConfig(output: output)
+        let configStore = CodexBarConfigStore()
+        let authoritativeConfig = (try? configStore.snapshotForMutation().config) ?? config
         let tokenContext: TokenAccountCLIContext
         do {
             tokenContext = try TokenAccountCLIContext(
                 selection: TokenAccountCLISelection(label: nil, index: nil, allAccounts: false),
-                config: config,
+                config: authoritativeConfig,
                 verbose: values.flags.contains("verbose"))
         } catch {
             Self.exit(
@@ -49,12 +51,12 @@ extension CodexBarCLI {
             targets: targets,
             allowKeychainPrompt: allowKeychainPrompt,
             preflight: { descriptor in
-                Self.cookieRefreshSkipResult(descriptor: descriptor, config: config)
+                Self.cookieRefreshSkipResult(descriptor: descriptor, config: authoritativeConfig)
             },
             operation: { descriptor in
                 await Self.refreshCookie(
                     descriptor: descriptor,
-                    config: config,
+                    config: authoritativeConfig,
                     tokenContext: tokenContext,
                     browserDetection: browserDetection)
             })
@@ -230,7 +232,8 @@ extension CodexBarCLI {
             }
         }
     }
-    // Provider-specific by design: ZoomMate multi-account requires explicit account selection.
+
+    /// Provider-specific by design: ZoomMate multi-account requires explicit account selection.
     private static func refreshZoomMateCookie(
         descriptor: ProviderDescriptor,
         config: CodexBarConfig,
